@@ -1583,6 +1583,7 @@ av_cold int ff_decklink_write_trailer(AVFormatContext *avctx)
     struct decklink_cctx *cctx = (struct decklink_cctx *)avctx->priv_data;
     struct decklink_ctx *ctx = (struct decklink_ctx *)cctx->ctx;
     uint32_t buffered;
+    int ret = 0;
 
     /* Shared memory client mode - just cleanup shm and exit */
     if (ctx->shm_buffer && !ctx->shm_is_server) {
@@ -1677,20 +1678,55 @@ av_cold int ff_decklink_write_trailer(AVFormatContext *avctx)
     }
 
     if (ctx->playback_started) {
-        BMDTimeValue actual;
-        ctx->dlo->StopScheduledPlayback(ctx->last_pts * ctx->bmd_tb_num,
-                                        &actual, ctx->bmd_tb_den);
+        BMDTimeValue actual = 0;
+        /* The card stops one frame after the requested time, so requesting
+         * last_pts ends playback exactly after the last frame. Requesting
+         * last_pts + 1 would add an extra held frame. On 2026-12-02 the card
+         * once failed to return the last frame at all; the timed wait below
+         * bounds that case instead of hanging. */
+        BMDTimeValue stop_time = ctx->last_pts * ctx->bmd_tb_num;
+        int timed_out = 0;
+        int in_flight;
+        int64_t frame_us, deadline_us;
+        struct timespec ts;
+
+        ctx->dlo->StopScheduledPlayback(stop_time, &actual, ctx->bmd_tb_den);
+        av_log(avctx, AV_LOG_INFO, "Stopped at %ld, requested %ld (last_pts=%"PRId64")\n",
+               (long) actual, (long) stop_time, ctx->last_pts);
+
+        /* Every frame still with the card should come back within the time
+         * it takes to play out the frames in flight. Allow 2 s on top for
+         * callback jitter. With a 60 frame buffer at 25 fps this is ~4.5 s. */
         pthread_mutex_lock(&ctx->mutex);
+        in_flight = ctx->frames_buffer - ctx->frames_buffer_available_spots;
+        frame_us = av_rescale(ctx->bmd_tb_num, 1000000, ctx->bmd_tb_den);
+        deadline_us = av_gettime() + (in_flight + 1) * frame_us + 2000000;
+        ts.tv_sec  = deadline_us / 1000000;
+        ts.tv_nsec = (deadline_us % 1000000) * 1000;
         if (!ctx->output_thread_error) {
             while (ctx->frames_buffer_available_spots < ctx->frames_buffer) {
-                     pthread_cond_wait(&ctx->cond, &ctx->mutex);
+                if (pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &ts) == ETIMEDOUT) {
+                    timed_out = 1;
+                    break;
+                }
             }
         }
+        if (timed_out)
+            av_log(avctx, AV_LOG_ERROR, "Timed out waiting for the card to return frames: "
+                   "%d of %d still outstanding after %.1f s. Disabling output anyway.\n",
+                   ctx->frames_buffer - ctx->frames_buffer_available_spots,
+                   in_flight, ((in_flight + 1) * frame_us + 2000000) / 1e6);
         pthread_mutex_unlock(&ctx->mutex);
-        if (!ctx->output_thread_error) {
+
+        if (!ctx->output_thread_error && !timed_out) {
             while (1){
                 ctx->dlo->GetBufferedVideoFrameCount(&buffered);
                 if (buffered == 0){
+                    break;
+                }
+                if (av_gettime() > deadline_us) {
+                    av_log(avctx, AV_LOG_ERROR, "Timed out waiting for %d buffered frames to finish\n", buffered);
+                    timed_out = 1;
                     break;
                 }
                 av_log(avctx, AV_LOG_DEBUG, "Waiting for %d buffered frames to finish\n", buffered);
@@ -1701,11 +1737,17 @@ av_cold int ff_decklink_write_trailer(AVFormatContext *avctx)
                 }
             }
         }
-        av_log(avctx, AV_LOG_INFO, "All frames returned, finishing up\n");
-        av_log(avctx, AV_LOG_INFO, "Stopped at %ld, requested %ld\n", actual, ctx->last_pts * ctx->bmd_tb_num);
+        if (!timed_out)
+            av_log(avctx, AV_LOG_INFO, "All frames returned, finishing up\n");
         ctx->dlo->DisableVideoOutput();
         if (ctx->audio)
             ctx->dlo->DisableAudioOutput();
+        /* A frame the card still holds could complete after ctx is freed.
+         * Fail the trailer so ffmpeg exits non-zero and the caller sees it. */
+        if (timed_out) {
+            ctx->dlo->SetScheduledFrameCompletionCallback(NULL);
+            ret = AVERROR(ETIMEDOUT);
+        }
     }
 
     ff_decklink_cleanup(avctx);
@@ -1738,7 +1780,7 @@ av_cold int ff_decklink_write_trailer(AVFormatContext *avctx)
     ff_ccfifo_uninit(&ctx->cc_fifo);
     av_freep(&cctx->ctx);
 
-    return 0;
+    return ret;
 }
 
 #if CONFIG_LIBKLVANC
